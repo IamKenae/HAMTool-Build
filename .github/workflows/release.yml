@@ -1,0 +1,365 @@
+name: Build and Publish Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version in strict vX.Y.Z format (for example v6.7.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-release
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: '22'
+  SOURCE_REPOSITORY: IamKenae/Hamtool-Dev
+  RELEASE_REPOSITORY: IamKenae/HAMTool
+
+jobs:
+  validate:
+    name: Validate release version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Validate strict vX.Y.Z tag
+        id: version
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_VERSION"
+          if [[ ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo 'Release version must use strict vX.Y.Z format (for example v6.7.0).' >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.platform }})
+    needs: validate
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: linux
+            artifact: release-linux
+          - os: windows-2022
+            platform: windows
+            artifact: release-windows
+          - os: macos-latest
+            platform: macos
+            artifact: release-macos
+
+    steps:
+      - name: Check out private source at release tag
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: refs/tags/${{ needs.validate.outputs.tag }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install Linux packaging dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends rpm fakeroot dpkg libarchive-tools
+
+      - name: Install dependencies
+        if: runner.os != 'Windows'
+        run: npm ci
+
+      - name: Install Windows dependencies without native rebuild
+        if: runner.os == 'Windows'
+        run: npm ci --ignore-scripts
+
+      - name: Install Windows audify native binary
+        if: runner.os == 'Windows'
+        run: npm rebuild audify --ignore-scripts=false --foreground-scripts
+
+      - name: Patch Electron build tooling
+        if: runner.os == 'Windows'
+        run: node scripts/patch-electron-vite-bytecode.cjs
+
+      - name: Ensure Electron binary is installed
+        shell: bash
+        run: |
+          node -e "const fs = require('node:fs'); const electron = require('electron'); if (!fs.existsSync(electron)) throw new Error('Electron binary is missing: ' + electron); console.log('Using Electron binary:', electron)"
+
+      - name: Verify release version matches package.json
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          package_version="$(node -p "require('./package.json').version")"
+          if [ "$RELEASE_VERSION" != "$package_version" ]; then
+            echo "Release version $RELEASE_VERSION does not match package.json version $package_version" >&2
+            exit 1
+          fi
+
+      - name: Build release package without publishing
+        if: runner.os != 'Windows'
+        run: npm run electron:dist -- --publish=never
+
+      - name: Build Windows release package without native rebuild
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          npm run electron:build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npx electron-builder --publish=never --config.npmRebuild=false
+
+      - name: Verify packaged Windows native modules
+        if: runner.os == 'Windows'
+        run: node scripts/verify-electron-native.cjs release/win-unpacked/resources --smoke
+
+      - name: Remove builder debug files
+        shell: bash
+        run: find release -type f -name '*-builder-debug.yml' -delete
+
+      - name: Stage release artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-upload
+          found=0
+          while IFS= read -r -d '' file; do
+            cp "$file" release-upload/
+            found=1
+          done < <(find release -maxdepth 1 -type f \( \
+            -iname '*.AppImage' -o -iname '*.deb' -o -iname '*.rpm' -o \
+            -iname '*.dmg' -o -iname '*.zip' -o -iname '*.exe' -o \
+            -iname '*.msi' -o -iname '*.blockmap' -o -iname 'latest*.yml' \
+          \) -print0)
+          if [ "$found" -ne 1 ]; then
+            echo 'No distributable Electron files were found in release/.' >&2
+            exit 1
+          fi
+          ls -1 release-upload
+
+      - name: Upload platform build artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: release-upload/*
+          if-no-files-found: error
+          retention-days: 7
+
+  android:
+    name: Build Android release
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out private source at release tag
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: refs/tags/${{ needs.validate.outputs.tag }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Set up Java
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Determine Android version
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          version="$RELEASE_VERSION"
+          version_code="$(node -e 'const parts = process.argv[1].split(".").map(Number); if (parts.length !== 3 || parts.some(value => !Number.isInteger(value) || value < 0 || value >= 1000)) process.exit(1); const code = parts[0] * 1000000 + parts[1] * 1000 + parts[2]; if (code > 2100000000) process.exit(1); console.log(code)' "$version")"
+          {
+            echo "ANDROID_VERSION_NAME=${version}-app"
+            echo "ANDROID_VERSION_CODE=${version_code}"
+          } >> "$GITHUB_ENV"
+
+      - name: Decode Android release keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then
+              echo "Missing $name repository secret." >&2
+              exit 1
+            fi
+          done
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/hamtool-release.jks"
+          chmod 600 "$RUNNER_TEMP/hamtool-release.jks"
+
+      - name: Build web assets and sync Capacitor
+        run: npm run build:android
+
+      - name: Build signed Android APK and AAB
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/hamtool-release.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: key0
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: bash gradlew bundleRelease assembleRelease --no-daemon
+
+      - name: Stage Android artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-upload
+          found=0
+          while IFS= read -r -d '' file; do
+            cp "$file" release-upload/
+            found=1
+          done < <(find android/app/build/outputs/apk/release android/app/build/outputs/bundle/release -maxdepth 1 -type f \( -name '*.apk' -o -name '*.aab' \) -print0)
+          if [ "$found" -ne 1 ]; then
+            echo 'No Android APK/AAB files were found.' >&2
+            exit 1
+          fi
+          ls -1 release-upload
+
+      - name: Upload Android build artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-android
+          path: release-upload/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Remove Android keystore
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/hamtool-release.jks"
+
+  publish:
+    name: Publish release to HAMTool
+    needs: [validate, build, android]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: release-*
+          path: release-upload
+          merge-multiple: true
+
+      - name: Verify release attachments
+        shell: bash
+        run: |
+          set -euo pipefail
+          find release-upload -maxdepth 1 -type f -printf '%f\n' | sort
+          test -n "$(find release-upload -maxdepth 1 -type f -name 'latest*.yml' -print -quit)"
+          test -n "$(find release-upload -maxdepth 1 -type f -name '*.blockmap' -print -quit)"
+          test -n "$(find release-upload -maxdepth 1 -type f \( -name '*.apk' -o -name '*.aab' \) -print -quit)"
+
+      - name: Write release notes
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<EOF
+          ## 中文
+
+          HAMTool $RELEASE_TAG 正式发布。
+
+          本版本由公开构建仓库 HAMTool-Build 从私有源码仓库 Hamtool-Dev 的标签 $RELEASE_TAG 构建。
+
+          ### 下载
+
+          - Windows：安装包（.exe）及更新元数据
+          - macOS：DMG（Intel / Apple Silicon）及更新元数据
+          - Linux：AppImage / deb / rpm
+          - Android：已签名 APK 与 AAB
+
+          发布附件包含安装包、更新元数据（latest*.yml）与 blockmap 文件。
+
+          ## English
+
+          HAMTool $RELEASE_TAG has been released.
+
+          This build was produced by the public HAMTool-Build repository from tag $RELEASE_TAG of the private Hamtool-Dev repository.
+
+          ### Assets
+
+          - Windows: installer (.exe) and update metadata
+          - macOS: DMG (Intel / Apple Silicon) and update metadata
+          - Linux: AppImage / deb / rpm
+          - Android: signed APK and AAB
+
+          Release assets include installers, update metadata (latest*.yml), and blockmap files.
+          EOF
+
+      - name: Create or update release in HAMTool
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          RELEASE_REPOSITORY: ${{ env.RELEASE_REPOSITORY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo 'Missing RELEASE_GITHUB_TOKEN repository secret.' >&2
+            exit 1
+          fi
+          shopt -s nullglob
+          files=(release-upload/*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo 'No release attachments found.' >&2
+            exit 1
+          fi
+          if gh release view "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${files[@]}" --repo "$RELEASE_REPOSITORY" --clobber
+            gh release edit "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" --title "$RELEASE_TAG" --notes-file release-notes.md
+          else
+            gh release create "$RELEASE_TAG" "${files[@]}" --repo "$RELEASE_REPOSITORY" --target main --title "$RELEASE_TAG" --notes-file release-notes.md
+          fi
