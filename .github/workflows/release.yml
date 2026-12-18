@@ -209,6 +209,18 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Verify release version matches package.json
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          package_version="$(node -p "require('./package.json').version")"
+          if [ "$RELEASE_VERSION" != "$package_version" ]; then
+            echo "Release version $RELEASE_VERSION does not match package.json version $package_version" >&2
+            exit 1
+          fi
+
       - name: Determine Android version
         shell: bash
         env:
@@ -255,13 +267,17 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-upload
-          found=0
+          apk_count=0
+          aab_count=0
           while IFS= read -r -d '' file; do
             cp "$file" release-upload/
-            found=1
+            case "$file" in
+              *.apk) apk_count=$((apk_count + 1)) ;;
+              *.aab) aab_count=$((aab_count + 1)) ;;
+            esac
           done < <(find android/app/build/outputs/apk/release android/app/build/outputs/bundle/release -maxdepth 1 -type f \( -name '*.apk' -o -name '*.aab' \) -print0)
-          if [ "$found" -ne 1 ]; then
-            echo 'No Android APK/AAB files were found.' >&2
+          if [ "$apk_count" -lt 1 ] || [ "$aab_count" -lt 1 ]; then
+            echo 'Both signed Android APK and AAB files are required.' >&2
             exit 1
           fi
           ls -1 release-upload
@@ -297,9 +313,21 @@ jobs:
         run: |
           set -euo pipefail
           find release-upload -maxdepth 1 -type f -printf '%f\n' | sort
-          test -n "$(find release-upload -maxdepth 1 -type f -name 'latest*.yml' -print -quit)"
-          test -n "$(find release-upload -maxdepth 1 -type f -name '*.blockmap' -print -quit)"
-          test -n "$(find release-upload -maxdepth 1 -type f \( -name '*.apk' -o -name '*.aab' \) -print -quit)"
+          require_attachment() {
+            local pattern="$1"
+            if [ -z "$(find release-upload -maxdepth 1 -type f -name "$pattern" -print -quit)" ]; then
+              echo "Missing required release attachment matching: $pattern" >&2
+              exit 1
+            fi
+          }
+          require_attachment 'latest*.yml'
+          require_attachment '*.blockmap'
+          require_attachment '*.exe'
+          require_attachment '*.dmg'
+          require_attachment '*.AppImage'
+          require_attachment '*.deb'
+          require_attachment '*.apk'
+          require_attachment '*.aab'
 
       - name: Write release notes
         shell: bash
