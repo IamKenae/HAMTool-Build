@@ -59,9 +59,14 @@ jobs:
           - os: windows-2022
             platform: windows
             artifact: release-windows
-          - os: macos-latest
-            platform: macos
-            artifact: release-macos
+          - os: macos-15-intel
+            platform: macos-x64
+            artifact: release-macos-x64
+            arch: x64
+          - os: macos-15
+            platform: macos-arm64
+            artifact: release-macos-arm64
+            arch: arm64
 
     steps:
       - name: Check out private source at release tag
@@ -78,6 +83,19 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
+
+      - name: Verify macOS runner architecture
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual="$(node -p 'process.arch')"
+          expected="${{ matrix.arch }}"
+          if [ "$actual" != "$expected" ]; then
+            echo "macOS runner architecture $actual does not match target $expected" >&2
+            exit 1
+          fi
+          echo "Verified macOS runner architecture: $actual"
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -125,7 +143,31 @@ jobs:
 
       - name: Build release package without publishing
         if: runner.os != 'Windows'
-        run: npm run electron:dist -- --publish=never
+        shell: bash
+        env:
+          HAMTOOL_TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          args=(--publish=never)
+          if [ -n "${{ matrix.arch }}" ]; then
+            args+=("--${{ matrix.arch }}")
+          fi
+          npm run electron:dist -- "${args[@]}"
+
+      - name: Verify packaged macOS bytecode
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          resources="$(find release -maxdepth 4 -type d -path '*/HAMTool.app/Contents/Resources' -print -quit)"
+          test -n "$resources" || {
+            echo 'Unable to locate packaged HAMTool.app/Contents/Resources' >&2
+            exit 1
+          }
+          node scripts/verify-electron-bytecode.cjs \
+            --resources "$resources" \
+            --electron "$resources/../MacOS/HAMTool" \
+            --arch "${{ matrix.arch }}"
 
       - name: Build Windows release package without native rebuild
         if: runner.os == 'Windows'
@@ -305,8 +347,296 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: release-*
-          path: release-upload
-          merge-multiple: true
+          path: release-artifacts
+          merge-multiple: false
+
+      - name: Stage release artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          for artifact in release-linux release-windows release-macos-x64 release-macos-arm64 release-android; do
+            if [ ! -d "release-artifacts/$artifact" ]; then
+              echo "Missing downloaded artifact directory: $artifact" >&2
+              exit 1
+            fi
+          done
+          for metadata in \
+            release-artifacts/release-macos-x64/latest-mac.yml \
+            release-artifacts/release-macos-arm64/latest-mac.yml; do
+            if [ ! -f "$metadata" ]; then
+              echo "Missing macOS update metadata: $metadata" >&2
+              exit 1
+            fi
+          done
+          rm -rf release-upload
+          mkdir -p release-upload
+          for artifact in release-artifacts/release-*; do
+            while IFS= read -r -d '' file; do
+              name="$(basename "$file")"
+              if [ "$name" = "latest-mac.yml" ]; then
+                continue
+              fi
+              if [ -e "release-upload/$name" ]; then
+                echo "Duplicate release artifact filename: $name" >&2
+                exit 1
+              fi
+              cp "$file" "release-upload/$name"
+            done < <(find "$artifact" -maxdepth 1 -type f -print0)
+          done
+          ls -1 release-upload
+
+      - name: Merge macOS update metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob
+          import json
+          import os
+          import re
+          import sys
+
+
+          def fail(message):
+              print(message, file=sys.stderr)
+              sys.exit(1)
+
+
+          def parse_scalar(raw):
+              raw = raw.strip()
+              if not raw:
+                  return None
+              if raw[0] == '"':
+                  try:
+                      return json.loads(raw)
+                  except json.JSONDecodeError as error:
+                      fail(f"Invalid double-quoted YAML scalar {raw!r}: {error}")
+              if raw[0] == "'":
+                  if len(raw) < 2 or raw[-1] != "'":
+                      fail(f"Invalid single-quoted YAML scalar: {raw}")
+                  return raw[1:-1].replace("''", "'")
+              if raw in ("null", "Null", "NULL", "~"):
+                  return None
+              if raw in ("true", "True", "TRUE"):
+                  return True
+              if raw in ("false", "False", "FALSE"):
+                  return False
+              if re.fullmatch(r"-?(?:0|[1-9][0-9]*)", raw):
+                  return int(raw)
+              if re.fullmatch(r"-?(?:0|[1-9][0-9]*)\.[0-9]+", raw):
+                  return float(raw)
+              return raw
+
+
+          def parse_key(raw):
+              return str(parse_scalar(raw))
+
+
+          def read_mapping(lines, index, indent):
+              result = {}
+              while index < len(lines):
+                  line_indent, content = lines[index]
+                  if line_indent < indent:
+                      break
+                  if line_indent > indent:
+                      fail(f"Unexpected YAML indentation: {content}")
+                  if content == "-" or content.startswith("- "):
+                      break
+                  key_text, separator, rest = content.partition(":")
+                  if not separator:
+                      fail(f"Invalid YAML mapping line: {content}")
+                  key = parse_key(key_text)
+                  rest = rest.strip()
+                  index += 1
+                  if rest == "":
+                      if index < len(lines) and lines[index][0] > indent:
+                          value, index = read_block(lines, index, lines[index][0])
+                      else:
+                          value = None
+                  else:
+                      value = parse_scalar(rest)
+                  result[key] = value
+              return result, index
+
+
+          def read_sequence(lines, index, indent):
+              items = []
+              while index < len(lines):
+                  line_indent, content = lines[index]
+                  if line_indent != indent or not (content == "-" or content.startswith("- ")):
+                      break
+                  rest = content[1:].strip()
+                  index += 1
+                  if rest == "":
+                      if index < len(lines) and lines[index][0] > indent:
+                          value, index = read_block(lines, index, lines[index][0])
+                      else:
+                          value = None
+                      items.append(value)
+                  elif ":" in rest and not rest.startswith(('"', "'")):
+                      key_text, _, value_text = rest.partition(":")
+                      item = {}
+                      key = parse_key(key_text)
+                      value_text = value_text.strip()
+                      if value_text == "":
+                          if index < len(lines) and lines[index][0] > indent:
+                              value, index = read_block(lines, index, lines[index][0])
+                          else:
+                              value = None
+                          item[key] = value
+                      else:
+                          item[key] = parse_scalar(value_text)
+                      if index < len(lines) and lines[index][0] > indent and not lines[index][1].startswith("- "):
+                          continuation, index = read_mapping(lines, index, lines[index][0])
+                          item.update(continuation)
+                      items.append(item)
+                  else:
+                      items.append(parse_scalar(rest))
+              return items, index
+
+
+          def read_block(lines, index, indent):
+              content = lines[index][1]
+              if content == "-" or content.startswith("- "):
+                  return read_sequence(lines, index, indent)
+              return read_mapping(lines, index, indent)
+
+
+          def load_yaml(path):
+              try:
+                  with open(path, encoding="utf-8") as handle:
+                      source = handle.read()
+              except OSError as error:
+                  fail(f"Unable to read {path}: {error}")
+              lines = []
+              for raw_line in source.splitlines():
+                  if not raw_line.strip() or raw_line.lstrip().startswith("#"):
+                      continue
+                  leading = raw_line[: len(raw_line) - len(raw_line.lstrip(" "))]
+                  if "\t" in leading:
+                      fail(f"Tabs are not allowed in YAML indentation: {path}")
+                  lines.append((len(leading), raw_line.strip()))
+              if not lines:
+                  fail(f"Empty YAML document: {path}")
+              if lines[0][0] != 0:
+                  fail(f"Unexpected root indentation in {path}")
+              document, index = read_block(lines, 0, 0)
+              if index != len(lines):
+                  fail(f"Unparsed YAML content in {path} at line {index}")
+              if not isinstance(document, dict):
+                  fail(f"Expected a YAML mapping in {path}")
+              return document
+
+
+          def dump_scalar(value):
+              if value is None:
+                  return "null"
+              if value is True:
+                  return "true"
+              if value is False:
+                  return "false"
+              if isinstance(value, (int, float)):
+                  return str(value)
+              if isinstance(value, str):
+                  return json.dumps(value, ensure_ascii=False)
+              fail(f"Unsupported YAML scalar value: {value!r}")
+
+
+          def dump_mapping(mapping, indent=0):
+              lines = []
+              pad = " " * indent
+              for key, value in mapping.items():
+                  key_text = key if re.fullmatch(r"[A-Za-z0-9_.-]+", key) else json.dumps(key, ensure_ascii=False)
+                  if isinstance(value, list):
+                      lines.append(f"{pad}{key_text}:")
+                      for item in value:
+                          if isinstance(item, dict) and item:
+                              entries = list(item.items())
+                              first_key, first_value = entries[0]
+                              first_key_text = first_key if re.fullmatch(r"[A-Za-z0-9_.-]+", first_key) else json.dumps(first_key, ensure_ascii=False)
+                              lines.append(f"{pad}  - {first_key_text}: {dump_scalar(first_value)}")
+                              for nested_key, nested_value in entries[1:]:
+                                  nested_key_text = nested_key if re.fullmatch(r"[A-Za-z0-9_.-]+", nested_key) else json.dumps(nested_key, ensure_ascii=False)
+                                  lines.append(f"{pad}    {nested_key_text}: {dump_scalar(nested_value)}")
+                          else:
+                              lines.append(f"{pad}  - {dump_scalar(item)}")
+                  elif isinstance(value, dict):
+                      lines.append(f"{pad}{key_text}:")
+                      lines.extend(dump_mapping(value, indent + 2))
+                  else:
+                      lines.append(f"{pad}{key_text}: {dump_scalar(value)}")
+              return lines
+
+
+          x64_metadata = "release-artifacts/release-macos-x64/latest-mac.yml"
+          arm64_metadata = "release-artifacts/release-macos-arm64/latest-mac.yml"
+          x64 = load_yaml(x64_metadata)
+          arm64 = load_yaml(arm64_metadata)
+
+
+          def validate_metadata(document, label):
+              version = document.get("version")
+              if not isinstance(version, str) or not version:
+                  fail(f"{label} metadata is missing version")
+              files = document.get("files")
+              if not isinstance(files, list) or not files:
+                  fail(f"{label} metadata is missing files")
+              for entry in files:
+                  if not isinstance(entry, dict):
+                      fail(f"{label} metadata files entries must be mappings")
+                  if not isinstance(entry.get("url"), str) or not entry["url"]:
+                      fail(f"{label} metadata files entry is missing url")
+                  if not isinstance(entry.get("sha512"), str) or not entry["sha512"]:
+                      fail(f"{label} metadata files entry is missing sha512")
+                  if not isinstance(entry.get("size"), int) or entry["size"] <= 0:
+                      fail(f"{label} metadata files entry is missing size")
+              return version, files
+
+
+          x64_version, x64_files = validate_metadata(x64, "x64")
+          arm64_version, arm64_files = validate_metadata(arm64, "arm64")
+          if x64_version != arm64_version:
+              fail(f"macOS metadata versions differ: x64={x64_version}, arm64={arm64_version}")
+          if not isinstance(x64.get("path"), str) or x64["path"] != x64_files[0]["url"]:
+              fail("x64 metadata path does not match its first files entry")
+          if not isinstance(x64.get("sha512"), str) or x64["sha512"] != x64_files[0]["sha512"]:
+              fail("x64 metadata sha512 does not match its first files entry")
+
+          merged_files = []
+          seen_urls = set()
+          for entry in x64_files + arm64_files:
+              url = entry["url"]
+              if url in seen_urls:
+                  fail(f"Duplicate macOS update file entry: {url}")
+              seen_urls.add(url)
+              merged_files.append(entry)
+          if len(merged_files) != 2:
+              fail(f"Expected two macOS update files, found {len(merged_files)}")
+
+          dmg_paths = sorted(glob.glob(os.path.join("release-upload", "*.dmg")))
+          blockmap_paths = sorted(glob.glob(os.path.join("release-upload", "*.dmg.blockmap")))
+          if len(dmg_paths) != 2:
+              fail(f"Expected two staged macOS DMGs, found {len(dmg_paths)}: {dmg_paths}")
+          if len(blockmap_paths) != 2:
+              fail(f"Expected two staged macOS DMG blockmaps, found {len(blockmap_paths)}: {blockmap_paths}")
+          dmg_names = {os.path.basename(path) for path in dmg_paths}
+          blockmap_names = {os.path.basename(path) for path in blockmap_paths}
+          if seen_urls != dmg_names:
+              fail(f"Merged latest-mac.yml files {sorted(seen_urls)} do not match staged DMGs {sorted(dmg_names)}")
+          for dmg_name in dmg_names:
+              if f"{dmg_name}.blockmap" not in blockmap_names:
+                  fail(f"Missing blockmap for staged macOS DMG: {dmg_name}")
+
+          merged = dict(x64)
+          merged["files"] = merged_files
+          with open(os.path.join("release-upload", "latest-mac.yml"), "w", encoding="utf-8") as handle:
+              handle.write("\n".join(dump_mapping(merged)) + "\n")
+          print(
+              f"Merged {x64_metadata} and {arm64_metadata}: "
+              f"{len(merged_files)} update files, 2 DMGs, 2 blockmaps; "
+              f"top-level path/sha512 from x64 ({merged['path']})."
+          )
+          PY
 
       - name: Verify release attachments
         shell: bash
@@ -321,6 +651,7 @@ jobs:
             fi
           }
           require_attachment 'latest*.yml'
+          require_attachment 'latest-mac.yml'
           require_attachment '*.blockmap'
           require_attachment '*.exe'
           require_attachment '*.dmg'

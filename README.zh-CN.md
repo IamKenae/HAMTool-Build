@@ -13,9 +13,9 @@
 
 1. 维护者在 Actions 中手动触发 **Build and Publish Release**（`workflow_dispatch`），输入严格 `vX.Y.Z` 格式的版本号（例如 `v6.7.0`）。
 2. `validate` job 拒绝任何不符合严格 `vX.Y.Z` 格式的输入（必须以 `v` 开头，由三个非负整数组成且不允许前导零）。
-3. Linux、Windows、macOS Electron 构建 job 以及 Android 签名 APK/AAB 构建 job 使用 `SOURCE_REPO_TOKEN` 从私有仓库 `IamKenae/Hamtool-Dev` 检出对应 tag。源码只存在于临时 runner 上，绝不会提交到本公开仓库。
-4. 各平台先把产物整理并上传为 workflow artifact。桌面端产物包含 electron-builder 生成的 `latest*.yml` 更新元数据和 `.blockmap` 文件（如有）；Android 产物包含签名后的 `.apk` 和 `.aab`。
-5. 只有所有构建全部成功后，独立的 `publish` job 才会运行。它下载全部 artifact，并使用 `RELEASE_GITHUB_TOKEN` 在 `IamKenae/HAMTool` 创建或更新 `vX.Y.Z` Release 并上传附件。任一平台构建失败时，`publish` 会被跳过，不会发布任何内容。
+3. Linux、Windows、两个 macOS Electron 构建 job 以及 Android 签名 APK/AAB 构建 job 使用 `SOURCE_REPO_TOKEN` 从私有仓库 `IamKenae/Hamtool-Dev` 检出对应 tag。源码只存在于临时 runner 上，绝不会提交到本公开仓库。macOS 分别使用 `macos-15-intel`（x64）和 `macos-15`（arm64）构建；每个 macOS job 都会断言 Node 的 `process.arch` 与目标架构一致，向私有构建脚本传递 `HAMTOOL_TARGET_ARCH` 和 `--x64` 或 `--arm64`，并在打包后调用私有检出源码中的 `scripts/verify-electron-bytecode.cjs` 校验打包应用中的 V8 字节码。
+4. 各平台先把产物整理并上传为 workflow artifact。桌面端产物包含 electron-builder 生成的 `latest*.yml` 更新元数据和 `.blockmap` 文件（如有）；Android 产物包含签名后的 `.apk` 和 `.aab`。两个 macOS job 分别上传 `release-macos-x64` 和 `release-macos-arm64` artifact，各自带有独立的 `latest-mac.yml`。
+5. 只有所有构建全部成功后，独立的 `publish` job 才会运行。它按 artifact 分目录下载全部产物（不启用 `merge-multiple`，避免两个 `latest-mac.yml` 互相覆盖），然后通过内联 Python 步骤把 x64 与 arm64 两份 `latest-mac.yml` 的 `files` 列表合并为一份更新元数据，并保留 x64 元数据的顶层 `path` 和 `sha512`。确认两份 DMG、两个 DMG blockmap 以及两条 macOS 更新文件条目同时存在后，才使用 `RELEASE_GITHUB_TOKEN` 在 `IamKenae/HAMTool` 创建或更新 `vX.Y.Z` Release 并上传附件。任一平台构建失败时，`publish` 会被跳过，不会发布任何内容。
 
 本工作流仅由 `workflow_dispatch` 触发，没有 `push`、`pull_request`、`issues` 或定时触发，因此来自 fork 的 PR 无法运行它或读取仓库 secrets。
 
@@ -51,7 +51,10 @@ Android 构建固定使用 keystore alias `key0`。将发布 keystore 转为 Bas
 - `ubuntu-latest` — 版本校验、Android 构建、发布；
 - `ubuntu-22.04` — Linux Electron 打包；
 - `windows-2022` — Windows Electron 打包；
-- `macos-latest` — macOS Electron 打包。
+- `macos-15-intel` — macOS Electron 打包（Intel x64）；
+- `macos-15` — macOS Electron 打包（Apple Silicon arm64）。
+
+两个 macOS runner 必须与目标架构匹配，因为 V8 字节码需要在对应架构的 runner 上编译和校验。
 
 按照 GitHub 条款，公开仓库使用标准 GitHub 托管 runner 免费，但需遵守 GitHub 的可接受使用政策以及平台整体限制。无需自建 self-hosted runner。如果本仓库改为私有，或使用更大规格、非标准 runner，GitHub 可能会计费 Actions 分钟数和 artifact 存储。请保持仓库公开，并将触发方式限制为 `workflow_dispatch`，避免不受信任的 PR 消耗 runner 或接触 secrets。workflow artifact 保留 7 天以控制存储占用。
 
