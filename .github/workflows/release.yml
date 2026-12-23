@@ -63,7 +63,7 @@ jobs:
             platform: macos-x64
             artifact: release-macos-x64
             arch: x64
-          - os: macos-15
+          - os: macos-latest
             platform: macos-arm64
             artifact: release-macos-arm64
             arch: arm64

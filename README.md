@@ -13,7 +13,7 @@ Do not copy application source code into this repository.
 
 1. A maintainer starts **Build and Publish Release** through `workflow_dispatch` and enters a version in strict `vX.Y.Z` format (for example `v6.7.0`).
 2. The `validate` job rejects any value that is not strict `vX.Y.Z` (leading `v`, three non-negative integers with no leading zeros).
-3. The Linux, Windows, and two macOS Electron build jobs and the signed Android APK/AAB build job check out the matching tag from the private repository `IamKenae/Hamtool-Dev` with `SOURCE_REPO_TOKEN`. The source is checked out only on the ephemeral runner and is never committed to this public repository. macOS is built separately on `macos-15-intel` (x64) and `macos-15` (arm64); each macOS job asserts that Node's `process.arch` matches its target, passes `HAMTOOL_TARGET_ARCH` and `--x64` or `--arm64` to the private build scripts, and after packaging runs the private checkout's `scripts/verify-electron-bytecode.cjs` against the packaged app.
+3. The Linux, Windows, and two macOS Electron build jobs and the signed Android APK/AAB build job check out the matching tag from the private repository `IamKenae/Hamtool-Dev` with `SOURCE_REPO_TOKEN`. The source is checked out only on the ephemeral runner and is never committed to this public repository. macOS is built separately on `macos-15-intel` (x64) and `macos-latest` (arm64); each macOS job asserts that Node's `process.arch` matches its target, passes `HAMTOOL_TARGET_ARCH` and `--x64` or `--arm64` to the private build scripts, and after packaging runs the private checkout's `scripts/verify-electron-bytecode.cjs` against the packaged app.
 4. Each platform stages its outputs and uploads them as workflow artifacts first. Desktop artifacts include `latest*.yml` update metadata and `.blockmap` files when produced by electron-builder; Android artifacts include the signed `.apk` and `.aab`. The two macOS jobs upload separate `release-macos-x64` and `release-macos-arm64` artifacts, each with its own `latest-mac.yml`.
 5. Only after every build succeeds does the separate `publish` job run. It downloads artifacts into separate per-artifact directories (not with `merge-multiple`, so the two `latest-mac.yml` files cannot overwrite each other), then uses an inline Python step to merge the `files` lists from the x64 and arm64 `latest-mac.yml` files into one update metadata file while keeping the x64 metadata's top-level `path` and `sha512`. It confirms that two DMGs, two DMG blockmaps, and both macOS update-file entries are present before creating or updating the `vX.Y.Z` release in `IamKenae/HAMTool` with `RELEASE_GITHUB_TOKEN`. If any build fails, `publish` is skipped and nothing is published.
 
@@ -52,7 +52,7 @@ The workflow uses only standard GitHub-hosted runners:
 - `ubuntu-22.04` — Linux Electron packaging;
 - `windows-2022` — Windows Electron packaging;
 - `macos-15-intel` — macOS Electron packaging for Intel x64;
-- `macos-15` — macOS Electron packaging for Apple Silicon arm64.
+- `macos-latest` — macOS Electron packaging for Apple Silicon arm64.
 
 Both macOS runners must match their target architecture because V8 bytecode is compiled and verified on the matching runner.
 
